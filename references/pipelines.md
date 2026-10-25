@@ -111,7 +111,7 @@ The executor partitions a serial pipeline into segments at materialization point
 
 Large/unknown-size streaming bodies are not snapshotted (default threshold 1 MB): such a segment runs at most once — streaming is preserved at the cost of that segment's retryability.
 
-## Triggered by a socket message (Cloudflare host only)
+## Triggered by a socket message
 
 A pipeline mount with `"webSocket": true` in its config (see `services.md`
 → "WebSocket-enabled mounts") runs its pipeline **per inbound socket

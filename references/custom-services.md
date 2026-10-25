@@ -65,7 +65,7 @@ export default async (msg, ctx) => {
 
 Cumulative streamed bytes (in or out) are bounded by the same materialization cap; exceeding it aborts the stream. The handler's wall-clock limit spans the whole stream (backpressure waits count against it). A streamed response is ephemeral — non-cacheable, no ETag. These flags are **JS-engine only**; the Wasm boundary still materializes.
 
-## Inbound WebSocket handlers (Cloudflare host only)
+## Inbound WebSocket handlers
 
 A `code:` mount with `"webSocket": true` (see `services.md` → "WebSocket-
 enabled mounts") may export up to three handlers beside `default`, one per

@@ -154,7 +154,7 @@ A `wrapper` mount carries **one** pipeline spec inline in its config (`config.pi
 
 Use `pipeline` when you need many authored specs per mount or per-path `access`; use `wrapper` for a single fixed pipeline that should look and behave like the mount it wraps.
 
-## WebSocket-enabled mounts (Cloudflare host only)
+## WebSocket-enabled mounts
 
 Any mount — a `pipeline`, a `code:` service, `wrapper`, even `file` — can
 accept inbound WebSocket connections by adding to its config:
@@ -233,10 +233,13 @@ pushes to its own mount's sockets with `ctx.sockets` instead (own-mount only,
 not role-checked — see `custom-services.md`), not through a `prefix` grant. Sending
 from a pipeline is documented in `pipelines.md`.
 
-**Cloudflare host only, for now.** Inbound WebSocket upgrade is served only
-on the Worker host — see `http-api.md` → "Hosts". On the Rust host a
-`webSocket`-flagged mount currently just serves the plain GET; bringing it
-to parity is a follow-up.
+**Both hosts.** The contract is identical on the Cloudflare and Rust hosts
+(one conformance suite runs against each). Two operational differences: on
+the Rust host sockets live in the node's memory, so a restart or upgrade
+closes them (clients should reconnect), where the Worker's hibernating
+sockets survive eviction; and a Rust node behind Apache needs
+`upgrade=websocket` on its `ProxyPass` line (the shipped vhost template has
+it; an older install must add it by hand).
 
 ## proxy — forward to an external API with host-injected auth (`api`)
 
@@ -254,6 +257,45 @@ Forward every request on the mount to a fixed external `target`, attaching crede
 - an inline object — e.g. `{"auth":"bearer","token":"secret:apiKey"}`; any `secret:<name>` leaf draws on the mount's granted tenant secrets (`"secrets": ["apiKey"]` + the tenant `secrets` block). For tenant-owned keys.
 
 Strategies: `bearer` (`token`), `header` (`name`,`value`), `basic` (`username`,`password`), `query` (`name`,`value`), `hmac` (`algorithm`,`secret`,`header` — signs the request body), `awsSigV4` (`accessKeyId`,`secretAccessKey`,`region`,`service`). Header/query/bearer/basic leave a streaming body untouched; `hmac`/`awsSigV4` materialize it to sign. The secret never appears in `GET /services/raw`.
+
+## apikeys — long-lived, revocable API keys (`api`; facet: `apikeys`)
+
+For clients that can't run the login flow (an MCP client, a script, CI). Keys are off unless this is mounted; without it an `rs2k_` bearer is refused (`401`). Needs the tenant `auth.jwtSecret`, which seals the key records (rotating it invalidates every key).
+
+```json
+{ "path": "/keys", "service": "apikeys",
+  "config": { "access": { "read": "authenticated", "invoke": "authenticated", "delete": "authenticated" },
+              "maxDays": 90, "adminRole": "A" } }
+```
+
+- `POST /keys` `{name, roles?, expiresInDays?}` → `201 {id, key, name, owner, roles, created, expires}`. **`key` is returned once** — store it. `roles` defaults to all of the caller's and may not exceed them (`403`); `expiresInDays` is 1..`maxDays` (default `maxDays`). Needs a login: a request authenticated by a key **cannot create keys**.
+- `GET /keys` → the caller's keys (every key for `adminRole`), never the secret. `DELETE /keys/<id>` → `204`; someone else's key is `404`.
+- Use: `Authorization: Bearer rs2k_<id>_<secret>` (header only, never a cookie). The request runs as the key's owner with the key's roles; `GET /auth/user` shows `kind: "key"`, `keyId`, and the owner's extra claims as they were at creation. Unknown, revoked, expired or malformed → `401`.
+- Roles are fixed at creation: removing a user's role doesn't shrink their keys — revoke and reissue. `maxDays` bounds a forgotten key.
+- Records live in the data store (`dataset`, default `apikeys`), sealed with an HMAC over the secret and every field: a record edited or planted through a `data` mount grants nothing (deleting one revokes it). Still keep that dataset out of data mounts where you can.
+- Connecting an MCP client with a key: `claude mcp add --transport http rs2 https://<host>/mcp --header "Authorization: Bearer rs2k_…"`.
+
+## mcp — the agent surface as an MCP server (`api`; facet: `mcp`)
+
+Mount it and any MCP client (Claude, Cursor, an agent framework) can use the tenant's entities, queries and actions as tools — no tool definitions to write or keep in sync.
+
+```json
+{ "path": "/mcp", "service": "mcp",
+  "config": { "access": { "read": "all", "invoke": "authenticated" },
+              "instructions": "Tools for the order desk." } }
+```
+
+- **Transport:** MCP Streamable HTTP, JSON responses only. The client POSTs JSON-RPC to the mount root (`initialize`, `ping`, `tools/list`, `tools/call`); notifications get `202`; `GET` is `405` (no SSE stream) and there are no sessions. Protocol versions `2025-11-25`, `2025-06-18`, `2025-03-26`; an unsupported `MCP-Protocol-Version` header is a `400`. No batches.
+- **Who may use it:** the mount's `invoke` role (MCP is all POST). Authenticate as for any request — `Authorization: Bearer <jwt>`, or, for a client configured once with a fixed header, an API key from an `apikeys` mount (`Bearer rs2k_…`, which doesn't expire hourly like a login token).
+- **Tools are the caller's agent surface**, read live from `/.well-known/rs2/agent-surface?surface=<surface>` as the caller, so they are already filtered by read permission and by each mount's `x-expose`; a change to config or a stored spec shows up on the next `tools/list`.
+  - each **action** (pipeline spec, wrapper, `code:` mount) → tool `<path as name>` calling `POST <path>`. An object `inputSchema` (pipeline envelope `input`, wrapper/manifest `inputSchema`) is the tool's input schema and the arguments are the body; a non-object schema is wrapped as `{body}`.
+  - each **query** → `GET <path>?<arguments>`; input schema from the query's `params`.
+  - each **entity** (data mount, store-pattern wrapper/`code:` mount) → `<name>_list`, `_get`, `_put` (`{path, record}`), `_delete`, over a `path` relative to the mount (`<dataset>/<key>` on a data mount).
+  - Names: the path with `/` and other non-`[A-Za-z0-9_-]` characters as `_` (`/orders/create` → `orders_create`, root → `root`), numeric suffixes on collision.
+  - Annotations from the effect class: `pure` → `readOnlyHint: true`; `idempotent` → `idempotentHint: true`; otherwise `idempotentHint: false`.
+- **Every call runs as the caller** — one ordinary internal request carrying their principal, so the target's own access checks, limits, idempotency and logging apply. A 4xx/5xx comes back as a tool result with `isError: true` and the problem document as text (the model sees why); a JSON object response is also returned as `structuredContent`; images come back as image content. Pass an `Idempotency-Key` for a call as `params._meta["rs2/idempotencyKey"]`.
+- **Config:** `surface` (the `x-expose` name to filter on, default `mcp`), `name` (`serverInfo.name`, default `rs2`), `instructions` (returned at `initialize`).
+- Not yet: resources, prompts, SSE streaming, `listChanged` notifications.
 
 ## message — outbound email and SMS over swappable providers (`api`; facet: `channels`)
 
@@ -373,7 +415,7 @@ Templates render pure output — they get no host capabilities (no data/file/fet
 
 ## auth — authentication & RBAC
 
-Endpoints and the role model are in `http-api.md`. Config notes: the tenant-level `auth` object holds the signing key and lockout policy; `"jwtUserProps": ["accountId", ...]` names user-record fields copied into the token as **extra claims** — they ride the JWT, come back from `GET /auth/user`, and bind into pipelines as `$_user.<field>` / `${_user.<field>}` (see `pipelines.md`). Extra claims are bearer authority for the whole session: only name fields that are **operator-writable-only** in the user dataset (enforce with the data mount's field-level authz — never a self-writable field), and remember a change to the record takes effect on next login, not on existing tokens. The mount itself usually needs no config beyond `access` (keep `login` reachable: `read` is irrelevant — these are POSTs, which map to `invoke` — so leave the auth mount access open or `invoke: "all"`). The service reads user records through the data capability (`userDataset`, default `users`). Seed users by PUTting records with an argon2id `passwordHash` into the dataset; a pipeline can compute the hash inline with `$hashPassword(password)` in a transform (see `pipelines.md`), so a provisioning pipeline can create login-ready users without hashing out of band.
+The `auth` mount is what turns token verification on (tenant `auth` settings alone verify nothing). It and `apikeys` are both authenticators: the host offers each request to every authenticating mount, each recognising only its own credential, so mount order doesn't matter. Endpoints and the role model are in `http-api.md`. Config notes: the tenant-level `auth` object holds the signing key and lockout policy; `"jwtUserProps": ["accountId", ...]` names user-record fields copied into the token as **extra claims** — they ride the JWT, come back from `GET /auth/user`, and bind into pipelines as `$_user.<field>` / `${_user.<field>}` (see `pipelines.md`). Extra claims are bearer authority for the whole session: only name fields that are **operator-writable-only** in the user dataset (enforce with the data mount's field-level authz — never a self-writable field), and remember a change to the record takes effect on next login, not on existing tokens. The mount itself usually needs no config beyond `access` (keep `login` reachable: `read` is irrelevant — these are POSTs, which map to `invoke` — so leave the auth mount access open or `invoke: "all"`). The service reads user records through the data capability (`userDataset`, default `users`). Seed users by PUTting records with an argon2id `passwordHash` into the dataset; a pipeline can compute the hash inline with `$hashPassword(password)` in a transform (see `pipelines.md`), so a provisioning pipeline can create login-ready users without hashing out of band.
 
 ## services — self-configuration API
 
