@@ -48,4 +48,4 @@ agent's skills directory under a `rs2` folder.
 
 ## License
 
-AGPL-3.0-only — see [`LICENSE`](LICENSE).
+MIT — see [`LICENSE`](LICENSE).
