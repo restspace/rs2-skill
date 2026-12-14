@@ -88,7 +88,7 @@ Tenant config carries an `auth` object: `{"jwtSecret": "<required>", "sessionMin
 Auth service endpoints (mounted, conventionally at `/auth`):
 
 - `POST /auth/login` `{email, password}` → 200 `{token, exp}` + `Set-Cookie: rs-auth=...` (HttpOnly, SameSite=Strict). Failures are uniform 401 (no user enumeration); `maxAttempts` failures lock for `lockMinutes` (401 + `Retry-After`).
-- `POST /auth/refresh` — with a valid token past 50% of its session, issues a fresh one; earlier, echoes the current token.
+- `POST /auth/refresh` — with a valid token past 50% of its session, issues a fresh one; earlier, echoes the current token. 401 if the user record is gone or its roles, kind or `jwtUserProps` values no longer match the token: sign in again.
 - `POST /auth/logout` → 204, clears the cookie.
 - `GET /auth/user` → the verified principal `{id, roles, kind, ...extra claims}` (401 if anonymous). Extra claims are the user-record fields named by the tenant's `auth.jwtUserProps` (e.g. `accountId`), copied into the JWT at login — see `services.md` → auth.
 
