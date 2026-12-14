@@ -30,7 +30,7 @@ Everything else — including `If-Match` mismatch on `PUT /services/raw` being 4
 | Endpoint (Cloudflare host only) | Does |
 | --- | --- |
 | `GET /admin/tenants` | `{"tenants": [{"name", "domains": [...], "configVersion"}]}` |
-| `PUT /admin/tenants/<name>` | Create/replace a tenant: `{"config": <tenant config>, "domains": ["api.acme.com"], "bootstrapAdmin": {"email","password"}?}`. Validates the name (`/`, `\`, `.` → 400), dry-builds the config (same errors as `PUT /services/raw`), registers the domains, and seeds the bootstrap admin **if absent** (needs `auth.jwtSecret`, else 400). 201 created / 200 replaced, with an `ETag` |
+| `PUT /admin/tenants/<name>` | Create/replace a tenant: `{"config": <tenant config>, "domains": ["api.acme.com"], "bootstrapAdmin": {"email","password","roles"?}?}`. Validates the name (`/`, `\`, `.` → 400), dry-builds the config (same errors as `PUT /services/raw`), registers the domains, and seeds the bootstrap admin **if absent** (`roles` is a space-separated string, default `"A E U"`; needs `auth.jwtSecret`, else 400). 201 created / 200 replaced, with an `ETag` |
 | `GET /admin/tenants/<name>` | The raw config, redacted like `/services/raw` |
 | `DELETE /admin/tenants/<name>?confirm=<name>` | Removes the registry entries and deletes the tenant's Durable Object storage (409 without `confirm`). Stored **files are not deleted** |
 | `PUT /admin/domains/<host>` | `{"tenant"}` — **claims** a host for a tenant (host lowercased; a malformed host name is a 400, and the same check applies to the `domains` array above). See "Attaching a customer's domain" below: **202** when it is not proven yet (and it does not route), 200 when it already is, 409 when another tenant holds the claim or the mapping |
@@ -97,9 +97,10 @@ Tokens are HS512 JWTs; send via `Authorization: Bearer <token>` or the `rs-auth`
 Role specs (mount `config.access`):
 
 ```json
-{ "read": "all", "write": "A E", "delete": "A", "invoke": "A E U" }
+{ "read": "all", "write": "E", "delete": "A", "invoke": "U" }
 ```
 
+- Built-in roles are `A` (admin), `E` (editor), `U` (user), with no implied hierarchy: give each user their role **plus every role below it** (admin `"A E U"`, editor `"E U"`), and name only the **lowest** role in a spec (`"E"`, not `"A E"`).
 - Method mapping: GET/HEAD/OPTIONS → `read` (default `all`); PUT/PATCH → `write` (default `A`); DELETE → `delete` (default = `write`); POST and other non-idempotent verbs → `invoke` (default = `write`). POST is the *action* verb everywhere (store keyless-create, pipeline run, auth login). `access` may also be the string `"open"` or `"authenticated"`.
 - Tokens: `all` (anyone), `authenticated` (any principal), a role name (principal must hold it), or role + path pattern (`"U /user/{email}"` — the role applies only under that path). In the pattern, `{email}` substitutes the principal id and any other `{name}` a string **extra claim** (`jwtUserProps`) — so `"authenticated /{accountId} A"` grants each user their own account's subtree. An unresolved placeholder never matches (fail closed).
 - No principal + unsatisfied spec → 401; principal lacking the role → 403.
